@@ -1,0 +1,380 @@
+"use client";
+
+import { useCallback, useEffect, useState } from "react";
+import { toast } from "sonner";
+import { Moon, Settings as SettingsIcon, Sun } from "lucide-react";import { useTheme } from "next-themes";
+import { AgentCanvas } from "@/components/roam/agent-canvas";
+import { DashboardPanel } from "@/components/roam/dashboard";
+import {
+  ModelSettingsPanel,
+  type ProviderStatusInfo,
+} from "@/components/roam/model-settings";
+import { PlatformSettingsPanel } from "@/components/roam/platform-settings";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Switch } from "@/components/ui/switch";
+import type { ModelConfig, PublishingConfig, Settings } from "@/lib/types";
+import type { ModelDescriptor } from "@/lib/llm/catalog";
+
+type MainView = "agent" | "dashboard";
+
+interface StoreInfoPayload {
+  kind: "supabase" | "local";
+  location: string;
+  warning: string | null;
+}
+
+interface RoamStatePayload {
+  configured: boolean;
+  error?: string;
+  store?: StoreInfoPayload;
+  settings?: Settings;
+  dailyTokensUsed?: number;
+}
+
+/**
+ * Roam's shell.
+ *
+ * One agent surface and one dashboard. Everything else the product used to
+ * carry (chat log, run inspector, job switcher, mocked demo) is gone: the
+ * agent canvas narrates its own work, so it does not need a separate log.
+ */
+export function RoamApp() {
+  const { theme, setTheme } = useTheme();
+  const [state, setState] = useState<RoamStatePayload | null>(null);
+  const [view, setView] = useState<MainView>("agent");
+  const [settingsOpen, setSettingsOpen] = useState(false);
+
+  // Settings form state
+  const [nicheDraft, setNicheDraft] = useState("");
+  const [capDraft, setCapDraft] = useState(3);
+  const [budgetDraft, setBudgetDraft] = useState(120000);
+  const [autonomyDraft, setAutonomyDraft] = useState<1 | 2 | 3>(2);
+  const [modelCatalog, setModelCatalog] = useState<ModelDescriptor[]>([]);
+  const [modelProviders, setModelProviders] = useState<ProviderStatusInfo[]>([]);
+  const [modelConfigDraft, setModelConfigDraft] = useState<ModelConfig | null>(
+    null
+  );
+  const [publishingConfigDraft, setPublishingConfigDraft] =
+    useState<PublishingConfig | null>(null);
+
+  const settings = state?.settings ?? null;
+
+  const fetchState = useCallback(async () => {
+    try {
+      const res = await fetch("/api/state", { cache: "no-store" });
+      const data = (await res.json()) as RoamStatePayload;
+      setState(data);
+    } catch {
+      // Keep previous state on transient poll error
+    }
+  }, []);
+
+  const fetchModels = useCallback(async () => {
+    try {
+      const res = await fetch("/api/models", { cache: "no-store" });
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        catalog?: ModelDescriptor[];
+        providers?: ProviderStatusInfo[];
+        config?: ModelConfig;
+      };
+      if (data.catalog) setModelCatalog(data.catalog);
+      if (data.providers) setModelProviders(data.providers);
+      if (data.config) setModelConfigDraft(data.config);
+    } catch {
+      // Model picker stays empty; settings still work
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchState();
+    const timer = setInterval(fetchState, 15000);
+    return () => clearInterval(timer);
+  }, [fetchState]);
+
+  useEffect(() => {
+    fetchModels();
+  }, [fetchModels]);
+
+  useEffect(() => {
+    if (settingsOpen) fetchModels();
+  }, [settingsOpen, fetchModels]);
+
+  useEffect(() => {
+    if (state?.settings) {
+      setNicheDraft(state.settings.niche);
+      setCapDraft(state.settings.daily_post_cap);
+      setBudgetDraft(state.settings.daily_token_budget);
+      setAutonomyDraft(state.settings.autonomy_level);
+      setPublishingConfigDraft(state.settings.publishing_config ?? null);
+    }
+  }, [state?.settings]);
+
+  async function saveSettingsForm(e: React.FormEvent) {
+    e.preventDefault();
+    try {
+      const res = await fetch("/api/settings", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          niche: nicheDraft,
+          daily_post_cap: capDraft,
+          daily_token_budget: budgetDraft,
+          autonomy_level: autonomyDraft,
+          ...(publishingConfigDraft
+            ? { publishing_config: publishingConfigDraft }
+            : {}),
+        }),
+      });
+      if (!res.ok) throw new Error("Failed to save settings");
+      setSettingsOpen(false);
+      toast.success("Settings saved");
+      await fetchState();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Settings save failed");
+    }
+  }
+
+  async function toggleKillSwitch(checked: boolean) {
+    try {
+      const res = await fetch("/api/settings", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ kill_switch: checked }),
+      });
+      if (!res.ok) throw new Error("Failed to toggle kill switch");
+      toast[checked ? "warning" : "success"](
+        checked ? "Global kill switch enabled" : "Kill switch cleared"
+      );
+      await fetchState();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Kill switch update failed");
+    }
+  }
+
+  const modelLabel = modelConfigDraft
+    ? `${modelConfigDraft.provider}/${modelConfigDraft.agent_model.split("/").pop()}`
+    : null;
+
+  return (
+    <div className="flex h-screen w-full flex-col overflow-hidden bg-background text-foreground">
+      {/* Top bar */}
+      <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-border bg-card px-3 md:px-5">
+        <div className="flex min-w-0 items-center gap-3">
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img
+            src="/logo-dark.svg"
+            width={92}
+            height={26}
+            alt="roam"
+            className="hidden h-[26px] w-auto sm:block dark:block"
+          />
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img
+            src="/logo-light.svg"
+            width={92}
+            height={26}
+            alt="roam"
+            className="hidden h-[26px] w-auto sm:block dark:hidden"
+          />
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img
+            src="/favicon.svg"
+            width={22}
+            height={22}
+            alt="roam"
+            className="size-[22px] sm:hidden"
+          />
+
+          <nav className="flex items-center gap-1 rounded-md border border-border bg-background p-0.5">
+            {(
+              [
+                ["agent", "Agent"],
+                ["dashboard", "Results"],
+              ] as Array<[MainView, string]>
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setView(id)}
+                className={`rounded px-2.5 py-1 text-xs font-medium transition-colors ${
+                  view === id
+                    ? "bg-primary/15 text-primary"
+                    : "text-muted-foreground hover:text-muted"
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </nav>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-2">
+          {modelLabel && (
+            <button
+              type="button"
+              onClick={() => setSettingsOpen(true)}
+              title="Model routing"
+              className="hidden max-w-[190px] items-center gap-1.5 rounded-md border border-border bg-muted/50 px-2 py-1 text-left font-mono text-[10px] text-muted-foreground hover:text-foreground sm:flex"
+            >
+              <span className="shrink-0 text-primary">
+                {modelConfigDraft?.provider}
+              </span>
+              <span className="truncate">{modelLabel.split("/").pop()}</span>
+            </button>
+          )}
+
+          <div className="flex items-center gap-1.5 rounded-md border border-border bg-muted/50 px-2 py-1">
+            <span className="hidden text-xs font-medium lg:inline">Kill switch</span>
+            <Switch
+              aria-label="Global kill switch"
+              checked={Boolean(settings?.kill_switch)}
+              onCheckedChange={toggleKillSwitch}
+            />
+          </div>
+
+          <Button
+            variant="ghost"
+            size="icon"
+            aria-label="Settings"
+            onClick={() => setSettingsOpen(true)}
+          >
+            <SettingsIcon className="size-4" />
+          </Button>
+
+          <Button
+            variant="ghost"
+            size="icon"
+            aria-label="Toggle theme"
+            onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
+          >
+            <Sun className="size-4 hidden dark:block" />
+            <Moon className="size-4 block dark:hidden" />
+          </Button>
+        </div>
+      </header>
+
+      {settings?.kill_switch && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-destructive/30 bg-destructive/10 px-4 py-2 text-xs text-destructive">
+          <span className="min-w-0">
+            Kill switch is on. Roam will not publish anything.
+          </span>
+          <Button size="sm" variant="outline" onClick={() => toggleKillSwitch(false)}>
+            Clear
+          </Button>
+        </div>
+      )}
+
+      {/* Surface */}
+      {view === "agent" ? (
+        <main className="flex min-h-0 flex-1 flex-col overflow-hidden">
+          <AgentCanvas />
+        </main>
+      ) : (
+        <main className="flex-1 overflow-y-auto px-4 py-5">
+          <DashboardPanel />
+        </main>
+      )}
+
+      {/* Settings Dialog */}
+      <Dialog open={settingsOpen} onOpenChange={setSettingsOpen}>
+        <DialogContent className="sm:max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>Roam settings</DialogTitle>
+            <DialogDescription>
+              Models, publishing connections and safety limits.
+            </DialogDescription>
+          </DialogHeader>
+          <form onSubmit={saveSettingsForm} className="flex min-h-0 flex-1 flex-col">
+            <DialogBody className="space-y-3 text-sm">
+              <div>
+                <label className="text-xs font-medium text-muted-foreground">
+                  Niche
+                </label>
+                <Input
+                  value={nicheDraft}
+                  onChange={(e) => setNicheDraft(e.target.value)}
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                <div>
+                  <label className="text-xs font-medium text-muted-foreground">
+                    Autonomy (1-3)
+                  </label>
+                  <Input
+                    type="number"
+                    min={1}
+                    max={3}
+                    value={autonomyDraft}
+                    onChange={(e) =>
+                      setAutonomyDraft(
+                        Math.min(3, Math.max(1, Number(e.target.value))) as
+                          | 1
+                          | 2
+                          | 3
+                      )
+                    }
+                  />
+                </div>
+                <div>
+                  <label className="text-xs font-medium text-muted-foreground">
+                    Daily post cap
+                  </label>
+                  <Input
+                    type="number"
+                    min={1}
+                    max={20}
+                    value={capDraft}
+                    onChange={(e) => setCapDraft(Number(e.target.value))}
+                  />
+                </div>
+                <div className="col-span-2 sm:col-span-1">
+                  <label className="text-xs font-medium text-muted-foreground">
+                    Token budget
+                  </label>
+                  <Input
+                    type="number"
+                    min={1000}
+                    step={5000}
+                    value={budgetDraft}
+                    onChange={(e) => setBudgetDraft(Number(e.target.value))}
+                  />
+                </div>
+              </div>
+              <ModelSettingsPanel
+                catalog={modelCatalog}
+                config={modelConfigDraft}
+                providers={modelProviders}
+                onChange={setModelConfigDraft}
+              />
+              <PlatformSettingsPanel
+                config={publishingConfigDraft}
+                onChange={setPublishingConfigDraft}
+              />
+            </DialogBody>
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => setSettingsOpen(false)}
+              >
+                Cancel
+              </Button>
+              <Button type="submit">Save settings</Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}
